@@ -12,6 +12,8 @@
 
 # testing
 /coverage
+.claude
+.agents
 
 # next.js
 /.next/
