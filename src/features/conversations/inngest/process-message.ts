@@ -1,11 +1,21 @@
 import { inngest } from "@/inngest/client";
+import { createAgent, gemini, openai } from "@inngest/agent-kit";
+import { groq } from "@ai-sdk/groq";
 import { Id } from "../../../../convex/_generated/dataModel";
 import { NonRetriableError } from "inngest";
 import { convex } from "@/lib/convex-client";
 import { api } from "../../../../convex/_generated/api";
+import {
+  CODING_AGENT_SYSTEM_PROMPT,
+  TITLE_GENERATOR_SYSTEM_PROMPT,
+} from "./constants";
+import { DEFAULT_CONVERSATION_TITLE } from "../constants";
 
 interface MessageEvent {
   messageId: Id<"messages">;
+  conversationId: Id<"conversations">;
+  projectId: Id<"projects">;
+  message: string;
 }
 
 export const processMessage = inngest.createFunction(
@@ -39,14 +49,100 @@ export const processMessage = inngest.createFunction(
     },
   },
   async ({ event, step }) => {
-    const { messageId } = event.data as MessageEvent;
+    const { messageId, conversationId, projectId, message } =
+      event.data as MessageEvent;
 
     const internalKey = process.env.LUNARIS_CONVEX_INTERNAL_KEY;
     if (!internalKey) {
       throw new NonRetriableError("CONVEX_INTERNAL_KEY is not configured");
     }
 
-    await step.sleep("wait-for-ai-processing", "50s");
+    //TODO: check if this is needed
+    await step.sleep("wait-for-db-sync", "1s");
+
+    //get conversation for title generation check
+    const conversation = await step.run("get-conversation", async () => {
+      return await convex.query(api.system.getConversationById, {
+        internalKey,
+        conversationId,
+      });
+    });
+    if (!conversation) {
+      throw new NonRetriableError("conversation not found");
+    }
+
+    //Fetch recent messages for conversation context
+    const recentMessages = await step.run("get-recent-messages", async () => {
+      return await convex.query(api.system.getRecentMessages, {
+        internalKey,
+        conversationId,
+        limit: 10,
+      });
+    });
+
+    //Build system prompt with conversation history (exclude the current processing messages)
+
+    let systemPrompt = CODING_AGENT_SYSTEM_PROMPT;
+
+    //Filter out the current processing message and empty messages
+    const contextMessages = recentMessages.filter(
+      (msg) => msg._id !== messageId && msg.content.trim() !== "",
+    );
+
+    if (contextMessages.length > 0) {
+      const historyText = contextMessages
+        .map((msg) => `${msg.role.toUpperCase()}: ${msg.content}`)
+        .join("\n\n");
+
+      systemPrompt += `\n\n## Previous Conversation (for context only - do NOT repeat these responses):\n${historyText}\n\n## Current request:\nRespond ONLY to the user's new message below. DO not repeat or reference your previous responses`;
+    }
+
+    //Generate conversation title if it's still the default
+    const shouldGenerateTitle =
+      conversation.title === DEFAULT_CONVERSATION_TITLE;
+
+    if (shouldGenerateTitle) {
+      const titleAgent = createAgent({
+        name: "title-generator",
+        system: TITLE_GENERATOR_SYSTEM_PROMPT,
+        model: openai({
+          model: "openrouter/free",
+          apiKey: process.env.OPENROUTER_API_KEY,
+          baseUrl: "https://openrouter.ai/api/v1",
+
+          // model: gemini({
+          //   model: "gemini-2.5-flash",
+          //turn on in case of anthropic models
+          // defaultParameters: {temperature: 0, max_tokens: 50}
+        }),
+      });
+
+      const { output } = await titleAgent.run(message, { step });
+
+      const textMessage = output.find(
+        (m) => m.type === "text" && m.role === "assistant",
+      );
+
+      if (textMessage?.type === "text") {
+        const title =
+          typeof textMessage.content === "string"
+            ? textMessage.content.trim()
+            : textMessage.content
+                .map((c) => c.text)
+                .join("")
+                .trim();
+
+        if (title) {
+          await step.run("update-conversation-title", async () => {
+            await convex.mutation(api.system.updateConversationTitle, {
+              internalKey,
+              conversationId,
+              title,
+            });
+          });
+        }
+      }
+    }
 
     await step.run("update-assistant-message", async () => {
       await convex.mutation(api.system.updateMessageContent, {
@@ -57,3 +153,5 @@ export const processMessage = inngest.createFunction(
     });
   },
 );
+
+// 1:18:47
